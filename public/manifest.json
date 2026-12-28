@@ -1,0 +1,18 @@
+{
+  "name": "CBP Bridge v2 — Code to GitHub",
+  "short_name": "CBP Bridge v2",
+  "description": "Mobile-ready ChatGPT/Gemini Code Bridge with CREATE, PATCH, APPEND, REPLACE, DELETE, Diff Preview & Shrink Protection.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
