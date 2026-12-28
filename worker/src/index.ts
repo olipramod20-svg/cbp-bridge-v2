@@ -13,6 +13,7 @@ import {
   upsertUserSettings,
 } from './db';
 import {
+  buildSessionCookie,
   clearSessionCookie,
   constantTimeEqual,
   createWorkerRateLimiter,
@@ -30,6 +31,205 @@ import {
   userSettingsUpdateSchema,
 } from './validation';
 
+const OAUTH_STATE_COOKIE = 'cbp_oauth_state';
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+
+// ---------- Base64 / UTF-8 / GitHub App JWT helpers ----------
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function pemToBytes(pem: string): { bytes: Uint8Array; isPkcs1: boolean } {
+  const normalized = pem.replace(/\\n/g, '\n').trim();
+  const isPkcs1 = normalized.includes('BEGIN RSA PRIVATE KEY');
+  const body = normalized
+    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, '')
+    .replace(/-----END [A-Z0-9 ]+-----/g, '')
+    .replace(/\s+/g, '');
+  const binary = atob(body);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return { bytes, isPkcs1 };
+}
+
+function derLength(length: number): Uint8Array {
+  if (length < 0x80) return new Uint8Array([length]);
+  const parts: number[] = [];
+  let n = length;
+  while (n > 0) {
+    parts.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return new Uint8Array([0x80 | parts.length, ...parts]);
+}
+
+function derConcat(tag: number, ...items: Uint8Array[]): Uint8Array {
+  const total = items.reduce((sum, arr) => sum + arr.length, 0);
+  const len = derLength(total);
+  const out = new Uint8Array(1 + len.length + total);
+  out[0] = tag;
+  out.set(len, 1);
+  let offset = 1 + len.length;
+  for (const arr of items) {
+    out.set(arr, offset);
+    offset += arr.length;
+  }
+  return out;
+}
+
+// Wraps PKCS#1 RSA private key (GitHub default .pem) in PKCS#8 for Web Crypto importKey
+function wrapPkcs1InPkcs8(pkcs1: Uint8Array): Uint8Array {
+  const version = new Uint8Array([0x02, 0x01, 0x00]);
+  const rsaOid = new Uint8Array([
+    0x30, 0x0d,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+    0x05, 0x00,
+  ]);
+  const privateKeyOctet = derConcat(0x04, pkcs1);
+  return derConcat(0x30, version, rsaOid, privateKeyOctet);
+}
+
+async function createGitHubAppJwt(appId: string, privateKeyPem: string): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
+  const payload = base64UrlEncode(
+    new TextEncoder().encode(JSON.stringify({ iat: now - 60, exp: now + 540, iss: appId.trim() }))
+  );
+  const signingInput = `${header}.${payload}`;
+
+  const { bytes, isPkcs1 } = pemToBytes(privateKeyPem);
+  const pkcs8Bytes = isPkcs1 ? wrapPkcs1InPkcs8(bytes) : bytes;
+  const keyBuffer = pkcs8Bytes.slice().buffer as ArrayBuffer;
+
+  const key = await crypto.subtle.importKey(
+    'pkcs8',
+    keyBuffer,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    key,
+    new TextEncoder().encode(signingInput)
+  );
+  return `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
+}
+
+async function githubFetch(url: string, token: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set('Accept', 'application/vnd.github+json');
+  headers.set('Authorization', `Bearer ${token}`);
+  headers.set('User-Agent', 'cbp-bridge-v2');
+  headers.set('X-GitHub-Api-Version', '2022-11-28');
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  return fetch(url, { ...init, headers });
+}
+
+async function getInstallationTokenForUser(
+  env: WorkerEnv,
+  ownerOrUserId: string,
+  userId?: string
+): Promise<string | null> {
+  if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY || !env.DB) return null;
+
+  const jwt = await createGitHubAppJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY);
+
+  const row = userId
+    ? await env.DB.prepare(
+        `SELECT installation_id FROM github_installations
+         WHERE user_id = ?1 AND status = 'active'
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+        .bind(userId)
+        .first<{ installation_id: string }>()
+    : await env.DB.prepare(
+        `SELECT installation_id FROM github_installations
+         WHERE LOWER(account_login) = LOWER(?1) AND status = 'active'
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+        .bind(ownerOrUserId)
+        .first<{ installation_id: string }>();
+
+  let installationId = row?.installation_id;
+
+  if (!installationId) {
+    const instListRes = await githubFetch('https://api.github.com/app/installations', jwt);
+    if (!instListRes.ok) return null;
+    const installations = (await instListRes.json()) as Array<{
+      id: number;
+      account?: { login?: string };
+    }>;
+    const match =
+      installations.find(
+        (item) => item.account?.login?.toLowerCase() === ownerOrUserId.toLowerCase()
+      ) ?? installations[0];
+    if (!match) return null;
+    installationId = String(match.id);
+  }
+
+  const tokenRes = await githubFetch(
+    `https://api.github.com/app/installations/${installationId}/access_tokens`,
+    jwt,
+    { method: 'POST' }
+  );
+  if (!tokenRes.ok) return null;
+  const tokenJson = (await tokenRes.json()) as { token?: string };
+  return tokenJson.token ?? null;
+}
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      const v = part.slice(idx + 1).trim();
+      try {
+        return v ? decodeURIComponent(v) : null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveCallbackUrl(env: WorkerEnv, requestUrl: string): string {
+  if (env.GITHUB_CALLBACK_URL && env.GITHUB_CALLBACK_URL.trim().length > 0) {
+    return env.GITHUB_CALLBACK_URL.trim();
+  }
+  return `${new URL(requestUrl).origin}/api/github/auth/callback`;
+}
+
+function resolveFrontendUrl(env: WorkerEnv, requestUrl: string): string {
+  if (env.ALLOWED_ORIGIN && env.ALLOWED_ORIGIN.trim().length > 0) {
+    return env.ALLOWED_ORIGIN.split(',')[0].trim().replace(/\/+$/, '');
+  }
+  return new URL(requestUrl).origin;
+}
+
+// ---------- Worker App ----------
+
 export interface CreateWorkerAppOptions {
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
@@ -38,11 +238,10 @@ export interface CreateWorkerAppOptions {
 export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
   const app = new Hono<{ Bindings: WorkerEnv }>();
   const checkRateLimit = createWorkerRateLimiter(
-    options.rateLimitMax ?? 60,
+    options.rateLimitMax ?? 120,
     options.rateLimitWindowMs ?? 60_000
   );
 
-  // Strict CORS allowlist, origin validation, request size limit, and rate limiting
   app.use('/api/*', async (c, next) => {
     const env = c.env ?? {};
     c.header('X-Content-Type-Options', 'nosniff');
@@ -93,7 +292,6 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
   });
 
   app.onError((_err, c) => {
-    // Never leak stack traces, tokens, or source code in API error responses.
     return c.json(
       { error: 'INTERNAL_ERROR', message: 'An unexpected server error occurred.' },
       500
@@ -168,7 +366,7 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
 
     return c.json({
       ok: true,
-      service: 'chatgpt-code-to-cloud-api',
+      service: 'cbp-bridge-v2',
       environment: c.env?.ENVIRONMENT ?? 'unknown',
       database: dbOk ? 'connected' : 'not_configured',
       githubConfigured: ghConfig.configured,
@@ -224,7 +422,7 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     });
   });
 
-  // 3. Logout & session revocation (CSRF protected)
+  // 3. Logout & session revocation
   app.post('/api/auth/logout', async (c) => {
     const auth = await requireSession(c);
     if ('error' in auth) return auth.error;
@@ -239,7 +437,241 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     return c.json({ ok: true, state: 'logged_out' });
   });
 
-  // 4. GitHub connection status
+  // 4. GitHub OAuth start
+  app.get('/api/github/auth/start', (c) => {
+    const clientId = c.env?.GITHUB_CLIENT_ID?.trim();
+    if (!clientId) {
+      return c.json(
+        { error: 'GITHUB_NOT_CONFIGURED', message: 'GITHUB_CLIENT_ID is missing.' },
+        503
+      );
+    }
+    const state = generateOpaqueToken(16);
+    const callbackUrl = resolveCallbackUrl(c.env, c.req.url);
+    const isProd = c.env?.ENVIRONMENT === 'production';
+
+    const stateCookie = [
+      `${OAUTH_STATE_COOKIE}=${encodeURIComponent(state)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=600',
+      ...(isProd ? ['Secure'] : []),
+    ].join('; ');
+
+    const authorizeUrl = new URL('https://github.com/login/oauth/authorize');
+    authorizeUrl.searchParams.set('client_id', clientId);
+    authorizeUrl.searchParams.set('redirect_uri', callbackUrl);
+    authorizeUrl.searchParams.set('state', state);
+
+    c.header('Set-Cookie', stateCookie);
+    return c.redirect(authorizeUrl.toString(), 302);
+  });
+
+  // 5. GitHub OAuth callback
+  app.get('/api/github/auth/callback', async (c) => {
+    const frontendUrl = resolveFrontendUrl(c.env, c.req.url);
+    const code = c.req.query('code');
+    const state = c.req.query('state');
+    const storedState = parseCookieValue(c.req.header('cookie'), OAUTH_STATE_COOKIE);
+    const isProd = c.env?.ENVIRONMENT === 'production';
+
+    const clearStateCookie = [
+      `${OAUTH_STATE_COOKIE}=`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=0',
+      ...(isProd ? ['Secure'] : []),
+    ].join('; ');
+
+    if (!code || !state || !storedState || !constantTimeEqual(storedState, state)) {
+      c.header('Set-Cookie', clearStateCookie);
+      return c.redirect(`${frontendUrl}/?github=error&reason=invalid_state`, 302);
+    }
+
+    const clientId = c.env?.GITHUB_CLIENT_ID?.trim();
+    const clientSecret = c.env?.GITHUB_CLIENT_SECRET?.trim();
+    const db = c.env?.DB;
+    if (!clientId || !clientSecret || !db) {
+      c.header('Set-Cookie', clearStateCookie);
+      return c.redirect(`${frontendUrl}/?github=error&reason=server_not_configured`, 302);
+    }
+
+    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'cbp-bridge-v2',
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        redirect_uri: resolveCallbackUrl(c.env, c.req.url),
+      }),
+    });
+
+    if (!tokenRes.ok) {
+      c.header('Set-Cookie', clearStateCookie);
+      return c.redirect(`${frontendUrl}/?github=error&reason=token_exchange_failed`, 302);
+    }
+
+    const tokenData = (await tokenRes.json()) as { access_token?: string; error?: string };
+    if (!tokenData.access_token) {
+      c.header('Set-Cookie', clearStateCookie);
+      return c.redirect(`${frontendUrl}/?github=error&reason=missing_access_token`, 302);
+    }
+
+    const userRes = await githubFetch('https://api.github.com/user', tokenData.access_token);
+    if (!userRes.ok) {
+      c.header('Set-Cookie', clearStateCookie);
+      return c.redirect(`${frontendUrl}/?github=error&reason=user_fetch_failed`, 302);
+    }
+    const ghUser = (await userRes.json()) as {
+      id: number;
+      login: string;
+      name?: string | null;
+    };
+
+    const userId = `usr_${ghUser.id}`;
+    const nowIso = new Date().toISOString();
+
+    await db
+      .prepare(
+        `INSERT INTO users (id, github_user_id, login, display_name, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(github_user_id) DO UPDATE SET
+           login = excluded.login,
+           display_name = excluded.display_name,
+           updated_at = excluded.updated_at`
+      )
+      .bind(userId, String(ghUser.id), ghUser.login, ghUser.name ?? ghUser.login, nowIso)
+      .run();
+
+    const storedUser = await db
+      .prepare('SELECT id FROM users WHERE github_user_id = ?1')
+      .bind(String(ghUser.id))
+      .first<{ id: string }>();
+    const activeUserId = storedUser?.id ?? userId;
+
+    try {
+      const instRes = await githubFetch(
+        'https://api.github.com/user/installations',
+        tokenData.access_token
+      );
+      if (instRes.ok) {
+        const instData = (await instRes.json()) as {
+          installations?: Array<{
+            id: number;
+            account?: { login?: string; type?: string };
+          }>;
+        };
+        for (const inst of instData.installations ?? []) {
+          const instIdStr = String(inst.id);
+          const instRefId = `inst_${instIdStr}`;
+          const acctLogin = inst.account?.login ?? ghUser.login;
+          const acctType = inst.account?.type ?? 'User';
+
+          await db
+            .prepare(
+              `INSERT INTO github_installations
+               (id, user_id, installation_id, account_login, account_type, status, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)
+               ON CONFLICT(installation_id) DO UPDATE SET
+                 user_id = excluded.user_id,
+                 account_login = excluded.account_login,
+                 status = 'active',
+                 updated_at = excluded.updated_at`
+            )
+            .bind(instRefId, activeUserId, instIdStr, acctLogin, acctType, nowIso)
+            .run();
+
+          const storedInst = await db
+            .prepare('SELECT id FROM github_installations WHERE installation_id = ?1')
+            .bind(instIdStr)
+            .first<{ id: string }>();
+          const actualInstRefId = storedInst?.id ?? instRefId;
+
+          const reposRes = await githubFetch(
+            `https://api.github.com/user/installations/${instIdStr}/repositories?per_page=100`,
+            tokenData.access_token
+          );
+          if (reposRes.ok) {
+            const reposData = (await reposRes.json()) as {
+              repositories?: Array<{
+                id: number;
+                name: string;
+                full_name: string;
+                default_branch?: string;
+                owner?: { login?: string };
+                permissions?: { push?: boolean };
+              }>;
+            };
+            for (const repo of reposData.repositories ?? []) {
+              const repoOwner = repo.owner?.login ?? acctLogin;
+              await db
+                .prepare(
+                  `INSERT INTO authorized_repositories
+                   (id, installation_ref_id, github_repo_id, owner, name, full_name, default_branch, can_push)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                   ON CONFLICT(installation_ref_id, full_name) DO UPDATE SET
+                     default_branch = excluded.default_branch,
+                     can_push = excluded.can_push`
+                )
+                .bind(
+                  `repo_${actualInstRefId}_${repo.id}`,
+                  actualInstRefId,
+                  repo.id,
+                  repoOwner,
+                  repo.name,
+                  repo.full_name,
+                  repo.default_branch ?? 'main',
+                  repo.permissions?.push === false ? 0 : 1
+                )
+                .run();
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: repos also refresh live on /api/github/repos
+    }
+
+    const rawSessionToken = generateOpaqueToken(32);
+    const tokenHash = await hashSessionToken(rawSessionToken);
+    const csrfToken = generateOpaqueToken(16);
+    const sessionId = `ses_${generateOpaqueToken(8)}`;
+    const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
+
+    await db
+      .prepare(
+        `INSERT INTO sessions (id, user_id, token_hash, csrf_token, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)`
+      )
+      .bind(sessionId, activeUserId, tokenHash, csrfToken, expiresAt)
+      .run();
+
+    const headers = new Headers();
+    headers.append('Set-Cookie', clearStateCookie);
+    headers.append('Set-Cookie', buildSessionCookie(rawSessionToken, SESSION_TTL_SECONDS, isProd));
+    headers.set('Location', `${frontendUrl}/?github=connected`);
+    return new Response(null, { status: 302, headers });
+  });
+
+  // 6. GitHub disconnect
+  app.post('/api/github/disconnect', async (c) => {
+    const auth = await requireSession(c);
+    if ('error' in auth) return auth.error;
+
+    await revokeSessionById(c.env.DB!, auth.session.id);
+    const isProd = c.env?.ENVIRONMENT === 'production';
+    c.header('Set-Cookie', clearSessionCookie(isProd));
+    return c.json({ ok: true, state: 'not_connected' });
+  });
+
+  // 7. GitHub connection status
   app.get('/api/github/status', async (c) => {
     const ghConfig = loadGitHubServerConfig({
       GITHUB_APP_ID: c.env?.GITHUB_APP_ID,
@@ -287,10 +719,52 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     });
   });
 
-  // 5. Authorized repositories (auth required)
+  // 8. Authorized repositories (live refresh + D1 cache fallback)
   app.get('/api/github/repos', async (c) => {
     const auth = await requireSession(c);
     if ('error' in auth) return auth.error;
+
+    try {
+      const instToken = await getInstallationTokenForUser(
+        c.env,
+        auth.session.login,
+        auth.session.userId
+      );
+      if (instToken) {
+        const res = await githubFetch(
+          'https://api.github.com/installation/repositories?per_page=100',
+          instToken
+        );
+        if (res.ok) {
+          const data = (await res.json()) as {
+            repositories?: Array<{
+              id: number;
+              name: string;
+              full_name: string;
+              private: boolean;
+              default_branch?: string;
+              owner?: { login?: string };
+              permissions?: { pull?: boolean; push?: boolean };
+            }>;
+          };
+          const repositories = (data.repositories ?? []).map((repo) => ({
+            id: repo.id,
+            owner: repo.owner?.login ?? auth.session.login,
+            name: repo.name,
+            fullName: repo.full_name,
+            defaultBranch: repo.default_branch ?? 'main',
+            private: Boolean(repo.private),
+            permissions: {
+              pull: repo.permissions?.pull ?? true,
+              push: repo.permissions?.push ?? true,
+            },
+          }));
+          return c.json({ repositories });
+        }
+      }
+    } catch {
+      // Fallback to D1 cache
+    }
 
     const repositories = await listAuthorizedRepositoriesForUser(
       c.env.DB!,
@@ -299,22 +773,295 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     return c.json({ repositories });
   });
 
-  // 6. Branch listing placeholder (auth required; live GitHub API call in backend deployment)
+  // 9. Branch listing
   app.get('/api/github/repos/:owner/:repo/branches', async (c) => {
     const auth = await requireSession(c);
     if ('error' in auth) return auth.error;
 
-    return c.json(
-      {
-        error: 'GITHUB_API_NOT_BOUND',
-        message:
-          'Live GitHub branch fetching requires deploying this Worker with a GitHub App installation token exchanger.',
-      },
-      501
+    const owner = c.req.param('owner');
+    const repo = c.req.param('repo');
+
+    const instToken = await getInstallationTokenForUser(c.env, owner, auth.session.userId);
+    if (!instToken) {
+      return c.json(
+        { error: 'GITHUB_INSTALL_TOKEN_FAILED', message: 'Could not obtain GitHub installation token.' },
+        502
+      );
+    }
+
+    const repoMetaRes = await githubFetch(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+      instToken
     );
+    const repoMeta = repoMetaRes.ok
+      ? ((await repoMetaRes.json()) as { default_branch?: string })
+      : { default_branch: 'main' };
+    const defaultBranch = repoMeta.default_branch ?? 'main';
+
+    const branchesRes = await githubFetch(
+      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`,
+      instToken
+    );
+    if (!branchesRes.ok) {
+      return c.json({ error: 'GITHUB_BRANCHES_FAILED', message: 'Unable to fetch branches.' }, 502);
+    }
+
+    const rawBranches = (await branchesRes.json()) as Array<{
+      name: string;
+      commit?: { sha?: string };
+      protected?: boolean;
+    }>;
+
+    const branches = rawBranches.map((b) => ({
+      name: b.name,
+      sha: b.commit?.sha ?? '',
+      isDefault: b.name === defaultBranch,
+      protected: Boolean(b.protected),
+    }));
+
+    return c.json({ branches });
   });
 
-  // 7. CBP package validation (reuses Phase 2 parser & validator!)
+  // 10. Commit approved CBP changes to GitHub
+  app.post('/api/github/commit', async (c) => {
+    const auth = await requireSession(c);
+    if ('error' in auth) return auth.error;
+
+    const body = (await c.req.json().catch(() => null)) as {
+      repository?: string;
+      branch?: string;
+      bundleId?: string;
+      projectId?: string;
+      projectName?: string;
+      explicitUserConfirmed?: boolean;
+      commitMessage?: string;
+      files?: Array<{
+        path: string;
+        operation: string;
+        preparedContent?: string;
+      }>;
+    } | null;
+
+    if (!body || !body.repository || !body.branch || !body.bundleId || !body.files?.length) {
+      return c.json(
+        {
+          ok: false,
+          repository: body?.repository ?? '',
+          branch: body?.branch ?? '',
+          bundleId: body?.bundleId ?? '',
+          commitMessage: '',
+          fileResults: [],
+          errorCode: 'INVALID_REQUEST',
+          errorMessage: 'Missing required commit fields.',
+        },
+        400
+      );
+    }
+
+    if (!body.explicitUserConfirmed) {
+      return c.json(
+        {
+          ok: false,
+          repository: body.repository,
+          branch: body.branch,
+          bundleId: body.bundleId,
+          commitMessage: '',
+          fileResults: [],
+          errorCode: 'CONFIRMATION_REQUIRED',
+          errorMessage: 'Explicit user confirmation is required before committing.',
+        },
+        403
+      );
+    }
+
+    const [owner, repo] = body.repository.split('/');
+    if (!owner || !repo) {
+      return c.json(
+        {
+          ok: false,
+          repository: body.repository,
+          branch: body.branch,
+          bundleId: body.bundleId,
+          commitMessage: '',
+          fileResults: [],
+          errorCode: 'INVALID_REPOSITORY',
+          errorMessage: 'Repository must be in owner/repo format.',
+        },
+        400
+      );
+    }
+
+    const instToken = await getInstallationTokenForUser(c.env, owner, auth.session.userId);
+    if (!instToken) {
+      return c.json(
+        {
+          ok: false,
+          repository: body.repository,
+          branch: body.branch,
+          bundleId: body.bundleId,
+          commitMessage: '',
+          fileResults: [],
+          errorCode: 'GITHUB_INSTALL_TOKEN_FAILED',
+          errorMessage: 'Could not obtain GitHub installation token.',
+        },
+        502
+      );
+    }
+
+    const commitMessage =
+      body.commitMessage?.trim() ||
+      `CBP Bridge v2: ${body.projectName ?? body.repository} (${body.bundleId})`;
+
+    const fileResults: Array<{
+      path: string;
+      operation: string;
+      status: 'SUCCESS' | 'FAILED' | 'CONFLICT' | 'SKIPPED';
+      sha?: string;
+      commitUrl?: string;
+      message: string;
+    }> = [];
+
+    let lastCommitSha: string | undefined;
+    let lastCommitUrl: string | undefined;
+
+    for (const file of body.files) {
+      const encodedPath = file.path
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      const contentsUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
+
+      let existingSha: string | undefined;
+      const getRes = await githubFetch(
+        `${contentsUrl}?ref=${encodeURIComponent(body.branch)}`,
+        instToken
+      );
+      if (getRes.ok) {
+        const meta = (await getRes.json()) as { sha?: string };
+        existingSha = meta.sha;
+      }
+
+      if (file.operation === 'DELETE') {
+        if (!existingSha) {
+          fileResults.push({
+            path: file.path,
+            operation: file.operation,
+            status: 'SKIPPED',
+            message: 'File did not exist on target branch.',
+          });
+          continue;
+        }
+        const delRes = await githubFetch(contentsUrl, instToken, {
+          method: 'DELETE',
+          body: JSON.stringify({
+            message: commitMessage,
+            sha: existingSha,
+            branch: body.branch,
+          }),
+        });
+        if (!delRes.ok) {
+          const errText = await delRes.text().catch(() => '');
+          fileResults.push({
+            path: file.path,
+            operation: file.operation,
+            status: 'FAILED',
+            message: errText || `Delete failed (HTTP ${delRes.status}).`,
+          });
+          continue;
+        }
+        const delData = (await delRes.json()) as { commit?: { sha?: string; html_url?: string } };
+        lastCommitSha = delData.commit?.sha ?? lastCommitSha;
+        lastCommitUrl = delData.commit?.html_url ?? lastCommitUrl;
+        fileResults.push({
+          path: file.path,
+          operation: file.operation,
+          status: 'SUCCESS',
+          commitUrl: delData.commit?.html_url,
+          message: 'Deleted successfully.',
+        });
+        continue;
+      }
+
+      const contentText = file.preparedContent ?? '';
+      const putBody: Record<string, string> = {
+        message: commitMessage,
+        content: utf8ToBase64(contentText),
+        branch: body.branch,
+      };
+      if (existingSha) putBody.sha = existingSha;
+
+      const putRes = await githubFetch(contentsUrl, instToken, {
+        method: 'PUT',
+        body: JSON.stringify(putBody),
+      });
+
+      if (!putRes.ok) {
+        const errText = await putRes.text().catch(() => '');
+        fileResults.push({
+          path: file.path,
+          operation: file.operation,
+          status: 'FAILED',
+          message: errText || `Commit failed (HTTP ${putRes.status}).`,
+        });
+        continue;
+      }
+
+      const putData = (await putRes.json()) as {
+        content?: { sha?: string };
+        commit?: { sha?: string; html_url?: string };
+      };
+      lastCommitSha = putData.commit?.sha ?? lastCommitSha;
+      lastCommitUrl = putData.commit?.html_url ?? lastCommitUrl;
+      fileResults.push({
+        path: file.path,
+        operation: file.operation,
+        status: 'SUCCESS',
+        sha: putData.content?.sha,
+        commitUrl: putData.commit?.html_url,
+        message: `${file.operation} committed.`,
+      });
+    }
+
+    const anyFailed = fileResults.some((r) => r.status === 'FAILED');
+
+    if (c.env?.DB) {
+      try {
+        await c.env.DB.prepare(
+          `INSERT INTO activity_records
+           (id, user_id, bundle_id, project_name, repository, branch, file_count, publish_requested, status, commit_url, summary)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10)`
+        )
+          .bind(
+            `act_${generateOpaqueToken(8)}`,
+            auth.session.userId,
+            body.bundleId,
+            body.projectName ?? body.repository,
+            body.repository,
+            body.branch,
+            body.files.length,
+            anyFailed ? 'FAILED' : 'SUCCESS',
+            lastCommitUrl ?? null,
+            commitMessage
+          )
+          .run();
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    return c.json({
+      ok: !anyFailed,
+      repository: body.repository,
+      branch: body.branch,
+      bundleId: body.bundleId,
+      commitSha: lastCommitSha,
+      commitUrl: lastCommitUrl,
+      commitMessage,
+      fileResults,
+    });
+  });
+
+  // 11. CBP package validation
   app.post('/api/cbp/validate', async (c) => {
     const body = await c.req.json().catch(() => null);
     const parsedBody = cbpValidateRequestSchema.safeParse(body);
@@ -355,7 +1102,7 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     });
   });
 
-  // 8. Change-plan metadata & bundle idempotency (auth + CSRF required; no source code stored)
+  // 12. Change-plan metadata & bundle idempotency
   app.post('/api/plans/metadata', async (c) => {
     const auth = await requireSession(c);
     if ('error' in auth) return auth.error;
@@ -402,7 +1149,7 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     return c.json({ ok: true, id, bundleId: parsed.data.bundleId }, 201);
   });
 
-  // 9. Push operation status (auth required)
+  // 13. Push operation status
   app.get('/api/push/status/:bundleId', async (c) => {
     const auth = await requireSession(c);
     if ('error' in auth) return auth.error;
@@ -418,7 +1165,7 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     return c.json({ ok: true, status });
   });
 
-  // 10. Activity history (auth required; metadata only)
+  // 14. Activity history
   app.get('/api/activity', async (c) => {
     const auth = await requireSession(c);
     if ('error' in auth) return auth.error;
@@ -427,7 +1174,7 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     return c.json({ activity });
   });
 
-  // 11. User settings (auth required; CSRF required for PUT)
+  // 15. User settings
   app.get('/api/settings', async (c) => {
     const auth = await requireSession(c);
     if ('error' in auth) return auth.error;
