@@ -173,7 +173,10 @@ async function getInstallationTokenForUser(
 
   if (!installationId) {
     const instListRes = await githubFetch('https://api.github.com/app/installations', jwt);
-    if (!instListRes.ok) return null;
+    if (!instListRes.ok) {
+  const t = await instListRes.text().catch(() => '');
+  throw new Error(`app/installations HTTP ${instListRes.status}: ${t}`);
+}
     const installations = (await instListRes.json()) as Array<{
       id: number;
       account?: { login?: string };
@@ -191,7 +194,10 @@ async function getInstallationTokenForUser(
     jwt,
     { method: 'POST' }
   );
-  if (!tokenRes.ok) return null;
+ if (!tokenRes.ok) {
+  const t = await tokenRes.text().catch(() => '');
+  throw new Error(`access_tokens HTTP ${tokenRes.status} (inst ${installationId}): ${t}`);
+}
   const tokenJson = (await tokenRes.json()) as { token?: string };
   return tokenJson.token ?? null;
 }
@@ -291,12 +297,12 @@ export function createWorkerApp(options: CreateWorkerAppOptions = {}) {
     await next();
   });
 
-  app.onError((_err, c) => {
-    return c.json(
-      { error: 'INTERNAL_ERROR', message: 'An unexpected server error occurred.' },
-      500
-    );
-  });
+ app.onError((err, c) => {
+  return c.json(
+    { error: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : 'Server error' },
+    500
+  );
+});
 
   async function requireSession(
     c: { env: WorkerEnv; req: { header: (name: string) => string | undefined } }
