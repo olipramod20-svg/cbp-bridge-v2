@@ -3,10 +3,14 @@ main = "worker/src/index.ts"
 compatibility_date = "2024-11-01"
 compatibility_flags = ["nodejs_compat"]
 
+[assets]
+directory = "./dist"
+not_found_handling = "single-page-application"
+
 [vars]
 ENVIRONMENT = "production"
 DEFAULT_SYNC_BRANCH = "main"
-ALLOWED_ORIGIN = "https://cbp-bridge-v2.pages.dev"
+ALLOWED_ORIGIN = "https://cbp-bridge-v2.olipramod20.workers.dev"
 
 [[d1_databases]]
 binding = "DB"
