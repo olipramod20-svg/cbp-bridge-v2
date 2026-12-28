@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Navigation } from './components/Navigation';
 import type { DashboardTab } from './components/Navigation';
 import { Placeholder } from './components/Placeholder';
@@ -133,7 +133,25 @@ export default function App() {
   const [commitResult, setCommitResult] = useState<GitHubCommitResult | null>(null);
   const [githubError, setGithubError] = useState<string | null>(null);
   const [activityLog, setActivityLog] = useState<ActivityEntry[]>([]);
-
+useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const status = await githubService.getAuthStatus();
+        if (!active) return;
+        setAuthStatus(status);
+        if (status.connected) {
+          const repos = await githubService.listRepositories();
+          if (active) setRepositories(repos);
+        }
+      } catch {
+        // Leave default state if status check fails
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
   const selectedRepo = useMemo(
     () => repositories.find((r) => r.fullName === selectedRepoName) ?? null,
     [repositories, selectedRepoName]
