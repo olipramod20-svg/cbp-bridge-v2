@@ -1,11 +1,11 @@
-import type { CbpValidationError } from './types';
+import type { CbpError } from './types';
 
 export interface DiagnosticReportOptions {
   title?: string;
   repository?: string;
   bundleId?: string;
   bridgeVersion?: string;
-  errors: ReadonlyArray<CbpValidationError | string>;
+  errors: ReadonlyArray<CbpError | string>;
 }
 
 /**
